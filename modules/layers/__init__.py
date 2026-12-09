@@ -30,6 +30,7 @@ from .orilayers import ConvLayer3D
 from .partiallayers import NDNLayerPartial
 from .partiallayers import ConvLayerPartial
 from .partiallayers import OriConvLayerPartial
+from .filterbanklayers import FilterbankLayer, GQMBankLayer
 #from .pyrlayers import PyrLayer
 #from .pyrlayers import ConvPyrLayer
 

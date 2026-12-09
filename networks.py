@@ -102,7 +102,9 @@ class FFnetwork(nn.Module):
             'partial_oriconv': layers.OriConvLayerPartial,
             'ptunlayer': layers.ParametricTuneLayer,
             'TEx_layer': layers.TExpansionlayer,
-            'NonConv_layer': layers.NonConvlayer
+            'NonConv_layer': layers.NonConvlayer,
+            'filterbank': layers.FilterbankLayer,
+            'gqmfilterbank': layers.GQMBankLayer
             #'PyrLayer': layers.PyrLayer,
             #'ConvPyrLayer': layers.ConvPyrLayer
             # 'external': layers.ExternalLayer,    
