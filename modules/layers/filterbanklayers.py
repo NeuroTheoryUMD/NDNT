@@ -41,9 +41,12 @@ class FilterbankLayer(Tlayer):
             transform_init: initial transformation of the filters
             ...
         """
+
+        num_chan = input_dims[0]
+
         # Tlayer dims are set by input_dims and num_lags
         super().__init__(
-            input_dims=[M,1,1,1], 
+            input_dims=[num_chan, M, 1,1], 
             num_lags=1, 
             num_filters=num_filters, reg_vals=reg_vals,
             output_norm=output_norm, num_inh=num_inh, pos_constraint=pos_constraint,
@@ -112,42 +115,51 @@ class FilterbankLayer(Tlayer):
         #    self.register_buffer(name, None if x is None else torch.as_tensor(x, dtype=torch.float32))
     # END FilterbankLayer.__init__()
 
-    #def render_filters(weight, A, c0, s0, Wd=17, nlag=10, size=60, origin=None, lag_last=True):
-    #def render_filters(self, weight, A, c0, s0, Wd=17, nlag=10, L=60, origin=None, lag_last=True):
     def preprocess_weights(self):
         """
         self.transforms (formally A) = affine transform paramters: 4 for each filter:
             dx, dy: shift in pixels from the starting center. The actual center is c0 + (dx, dy).
-            ls: log of the size change. The actual scale is s0 · exp(ls). A larger ls makes the filter smaller in the stimulus. Over the allowed range of ±0.5, the footprint goes from ×1.65 (at −0.5) to ×0.61 (at +0.5).
-            θ: rotation in radians, counter-clockwise in the (axis 0, axis 1) plane. θ = 0 is the horizontal reference.
-            # optional fifth: la = log of the aspect ratio. The actual aspect ratio is exp(la). A larger la makes the filter taller in the stimulus. Over the allowed range of ±0.5, the footprint goes from ×1.65 (at +0.5) to ×0.61 (at −0.5).
+            ls: log of the size change. The actual scale is s0 · exp(ls). A larger ls makes the 
+                filter smaller in the stimulus. Over the allowed range of ±0.5, the footprint goes 
+                from ×1.65 (at −0.5) to ×0.61 (at +0.5).
+            θ: rotation in radians, counter-clockwise in the (axis 0, axis 1) plane. θ = 0 is the 
+                horizontal reference.
+            # optional fifth: la = log of the aspect ratio. The actual aspect ratio is exp(la). 
+                A larger la makes the filter taller in the stimulus. Over the allowed range of ±0.5, 
+                the footprint goes from ×1.65 (at +0.5) to ×0.61 (at −0.5).
         
+        Now adding that the input channel dimension can be > 1 (NCH), in which case filterbank is applied
+        to each channel separately, and the outputs are summed across channels. The output of this layer 
+        is a linear combination of the filterbank outputs, with weights given by self.weight.
+
         filterbank (Wd*Wd*nlag, M), weight (M, n), A (4 or 5, n), c0 (2, n), s0 (n,) ->(n, size, size, nlag), or (n, nlag, size, size) if lag_last=False.
         size, origin: the output grid. Default (origin None) is the full size x size field, pixel (i, j) at field coordinates (i, j). For a stimulus crop pass
-        a (2, n) integer-valued origin = field coordinates (axis 0, axis 1) of the crop's first pixel (crop_origin), then stim[:, :, i0:i0 + size, j0:j0 + size] lines up."""
+        a (2, n) integer-valued origin = field coordinates (axis 0, axis 1) of the crop's first pixel (crop_origin), then stim[:, :, i0:i0 + size, j0:j0 + size] lines up.
+        """
 
-        lag_last = True
+        NCH = self.input_dims[0]
         Wd = self.fb_dims[0]  # this should be set by imported filter bank
         nlags = self.fb_dims[2]
-        #n, dt = weight.shape[1], weight.dtype
         half = self.fb_dims[0] // 2
         c0 = self.locs
 
-        #n = self.num_filters
-        origin = None
+        # filterbank and weights
+        w = self.weight.reshape(NCH, self.M, self.num_filters)  # (NCH, M, n)
         #r = (self.filterbank @ self.weight).T.reshape(self.num_filters, Wd, Wd, nlags).permute(0, 3, 1, 2)       # canonical patterns, (n, lag, qx, qy)
-        r = (self.filterbank @ self.weight).T.reshape(self.num_filters, Wd, Wd, nlags).permute(0, 3, 1, 2)       # canonical patterns, (n, lag, qx, qy)
-        #dx, dy, ls, th = self.transform[0], self.transform[1], 0.5*torch.tanh(self.transform[2]), self.transform[3]
+        r = (self.filterbank @ w).reshape(NCH, Wd, Wd, nlags, self.num_filters).permute(4, 0, 3, 1, 2)  # (NF, NCH, lag, qx, qy)
+        r = r.reshape(-1, self.num_filters*NCH*nlags, Wd, Wd)  # (NF, extra_dims, L, L)
+
+        # Affine transform details
         dx, dy, ls, th = self.transform[0], self.transform[1], self.transform[2], self.transform[3]
-        s = (torch.exp(self.precise_scaling(ls)))[:, None, None]  # assume starting scale of 1  
+        s = (torch.exp(self.precise_scaling(ls)))[:, None, None]  # assume starting scale of 1
+        #dx, dy, ls, th = self.transform[0], self.transform[1], 0.5*torch.tanh(self.transform[2]), self.transform[3]
         #s = torch.exp(ls)[:, None, None]      
-        #s = (s0 * torch.exp(ls))[:, None, None]
         #la = self.transform[4] if self.transform.shape[0] == 5 else torch.zeros_like(dx)
+
+        # build grid for sampling from filterbank to 60x60 (full res)
         ar = torch.arange(self.input_dims[1], dtype=torch.float32, device=self.weight.device)
         I, J = torch.meshgrid(ar, ar, indexing='ij')
         I, J = I[None], J[None]
-        if origin is not None:
-            I, J = I + origin[0][:, None, None], J + origin[1][:, None, None]
         di = I - (c0[0] + dx)[:, None, None]   # pixel minus the filter's center
         dj = J - (c0[1] + dy)[:, None, None]
         c, sn = torch.cos(th)[:, None, None], torch.sin(th)[:, None, None]
@@ -156,35 +168,42 @@ class FilterbankLayer(Tlayer):
         #qx = s * torch.exp(la / 2)[:, None, None] * (c * di + sn * dj)  # canonical coordinates of every field pixel
         #qy = s * torch.exp(-la / 2)[:, None, None] * (-sn * di + c * dj)
         grid = torch.stack([2 * (qy + half) / (Wd - 1) - 1, 2 * (qx + half) / (Wd - 1) - 1], -1)  # grid_sample wants (x = width = qy, y = height = qx) in [-1, 1]
-        #print('grid shape:', grid.shape)
-        #print('r shape:', r.shape)
-        #out = F.grid_sample(r, grid, mode='bicubic', padding_mode='zeros', align_corners=True) * s[:, None]
-        if self.num_filters > 1:
-            out = (F.grid_sample(
-                r.reshape(-1, nlags*self.num_filters, Wd, Wd),
-                grid, mode='bicubic', padding_mode='zeros', align_corners=True) * s[:, None]).reshape(
-                    self.num_filters, nlags, self.input_dims[1], self.input_dims[2])
-        else:
-            out = F.grid_sample(r, grid, mode='bicubic', padding_mode='zeros', align_corners=True) * s[:, None]     # grid_sample is channels first: the lags are the channels
-        #return out.permute(0, 2, 3, 1).contiguous() if lag_last else out
-        return out.permute(2, 3, 1, 0).contiguous() if lag_last else out
+
+        out = F.grid_sample(r, grid, mode='bicubic', padding_mode='zeros', align_corners=True) * s[:, None]
+        out = out.reshape([self.num_filters, NCH, nlags, self.input_dims[1], self.input_dims[2]]).permute(1, 3, 4, 2, 0).contiguous()
+        return out.reshape([-1, self.num_filters]) 
+        #if self.num_filters > 1:
+        #    out = (F.grid_sample(
+        #        r.reshape(-1, nlags*self.num_filters, Wd, Wd),
+        #        grid, mode='bicubic', padding_mode='zeros', align_corners=True) * s[:, None]).reshape(
+        #            self.num_filters, nlags, self.input_dims[1], self.input_dims[2])
+        #else:
+        #    out = F.grid_sample(r, grid, mode='bicubic', padding_mode='zeros', align_corners=True) * s[:, None]     # grid_sample is channels first: the lags are the channels
+        #return out.permute(2, 3, 1, 0).contiguous().reshape([-1, self.num_filters]) 
     # END FilterbankLayer.preprocess_weights()
 
-    @staticmethod
-    def precise_scaling(u):
+    def precise_scaling(self, u):
         """
         fancy scaling that maps the range of u to a log scale s that is always 
         inside [S_LO, S_HI], with u = 0 giving S_MED. The mapping is a sigmoid 
         in log space, with a bias B that makes the median footprint (S_MED) correspond
         to u = 0."""
-
         import math
-        S_LO, S_HI = 17 / 60, 17 / 12      # footprint limits: 60 px (the whole field) and 12 px
-        S_MED = 17 / 25                    # start at the median kQs footprint (25 px); kLs: 17 / 30
+        fbL = self.fb_dims[0]  # filter width in pixels
+        S_LO, S_HI = fbL / 60, fbL / 12      # footprint limits: 60 px (the whole field) and 12 px
+        S_MED = fbL / 25                    # start at the median kQs footprint (25 px); kLs: 17 / 30
         LO, HI = math.log(S_LO), math.log(S_HI)
         B = math.log((math.log(S_MED) - LO) / (HI - math.log(S_MED)))
         return LO + (HI - LO) * torch.sigmoid(u + B)
     # END FilterbankLayer.precise_scaling()
+
+    @property
+    def angle(self):
+        return 180-self.transform[3].cpu().detach().numpy()*180/np.pi
+
+    @property
+    def scale(self):
+        return self.fb_dims[0] / torch.exp(self.precise_scaling(self.transform[2])).cpu().detach().numpy()
 
     def load_filterbank(self, path):
         """
